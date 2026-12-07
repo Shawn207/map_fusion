@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Fuse the point-cloud maps recorded separately by Spot and the UAV into one frame: extract the clouds from two ROS1 bags, correct the offset between the two maps with a rigid ICP, write the merged PCD, and open it in CloudCompare.
+Fuse the point-cloud maps recorded separately by Spot and the UAV into one frame: extract the clouds from two ROS1 bags, correct the offset between the two maps with a rigid ICP, cut out the points each robot scanned on the other robot, write the merged PCD, and open it in CloudCompare.
 
 ```bash
 ~/map_fusion/fuse_maps.py --spot spot.bag --uav flight.bag --out ~/bags/fused_xxxx
@@ -51,6 +51,10 @@ Requirements on the clouds:
 | `--uav-init X Y Z YAW_DEG` | none | Initial transform `map -> UAV cloud frame` given by hand; highest priority |
 | `--voxel` | `0.05` | Voxel size (m) used for ICP and for the metrics |
 | `--no-icp` | off | Apply only the initial transform, skip ICP |
+| `--keep-robots` | off | Do not remove the points each robot scanned on the other robot |
+| `--box-margin` | `0.5` | Inflation (m) added on every side of the collision boxes |
+| `--spot-box` / `--uav-box` | from robot config | Collision box `XMIN YMIN ZMIN XMAX YMAX ZMAX` in the body frame; overrides the config |
+| `--robot-configs DIR ...` | code mirrors | `autonomous_robot` cfg directories searched for `collision_box` |
 | `--no-view` | off | Do not open CloudCompare |
 
 ## Pipeline
@@ -64,19 +68,50 @@ Requirements on the clouds:
    - Only locally planar points of the Spot map are used as targets (PCA over 20 nearest neighbours).
    - The correspondence distance is tightened in three stages: 0.5 m → 0.25 m → 0.10 m.
    - Residuals are weighted with a Cauchy kernel to reduce the influence of non-overlapping regions and dynamic objects.
-4. **Write results**: apply the transform to the full-resolution clouds, write them out, and compute the overlap metrics before and after alignment.
-5. **Visualize**: start CloudCompare in the background on `merged_aligned.pcd`; the script then exits.
+4. **Remove the other robot**: cut out of each cloud the points that fall on the other robot (details below).
+5. **Write results**: apply the transform to the full-resolution clouds and write them out.
+6. **Visualize**: start CloudCompare in the background on `merged_aligned.pcd`; the script then exits.
 
 For the two bags from 2026-12-05 (Spot 3.6 M points, UAV 1.14 M points) the whole pipeline takes about 13 seconds.
+
+## Removing the other robot
+
+When both robots are in the scene, each one scans the other, which leaves a smear of points along the other robot's path. Step 4 removes them, scan by scan:
+
+1. For every scan, take the other robot's position at the scan's timestamp (linear interpolation of its odometry, in the `map` frame after alignment).
+2. Drop every point of that scan that lies inside a box around that position.
+
+**The box.** The starting point is the `collision_box` the planner uses, read from `autonomous_robot/cfg/<platform>/multi_robo_occ_map_param.yaml`. Each robot's own code mirror is searched first, because the two mirrors disagree on the UAV box; if no file is found, values copied into the script are used.
+
+| Robot | Config file (platform) | `collision_box` (body frame) | Box actually used (margin 0.5 m) |
+|---|---|---|---|
+| Spot | `~/spot_mirror/.../cfg/exploration_spot` | `[-0.3, -0.15, -0.15, 0.3, 0.15, 0.5]` | ±0.80 m in x/y, z from −0.65 to 1.00 m |
+| UAV | `~/uav_mirror/.../cfg/exploration_px4_uav` | `[-0.12, -0.12, 0.0, 0.2, 0.2, 0.2]` | ±0.70 m in x/y, z from −0.50 to 0.70 m |
+
+The box is made conservative in two ways:
+
+- **Yaw-free**: the horizontal half-size is the largest `|x|`, `|y|` of the collision box, applied as a square aligned with the map axes. This is the same construction as the planner's inter-robot check and holds for any heading.
+- **Inflated**: `--box-margin` (default 0.5 m) is added on every side. The planner's own margin is 0.1 m, which is not enough here: in the 2026-12-05 data the UAV sees Spot from about −0.8 to +0.2 m along Spot's x axis and down to about −0.6 m in z (legs), well outside the planner box. The margin also absorbs clock offset between the robots and the offset between the pose frame used here and the one the planner uses.
+
+**Outside the other bag's time range.** The two bags rarely cover the same time span. For scans taken before the other robot's odometry starts or after it ends, the first or last known pose is held, on the assumption that the robot was sitting there. On 2026-12-05 this applies to 203 of the 388 Spot scans, taken after the UAV bag ended with the UAV landed; Spot still sees it there.
+
+**Result on the 2026-12-05 data**: 4,252 points (0.37%) removed from the UAV cloud and 26,823 points (0.75%) from the Spot cloud. The removed points are written to `removed_robot_points.pcd` so the cut can be inspected.
+
+Side effects to be aware of:
+
+- The box also removes real structure inside it, mainly the floor patch under the robot. That patch stays in the map only if it was scanned while the other robot was elsewhere.
+- The removal runs after ICP, so the ICP itself still sees the robot points. They are under 1% of the data and are down-weighted by the robust kernel.
+- A robot does not remove points on itself from its own cloud.
 
 ## Output
 
 | File | Content |
 |---|---|
 | `merged_aligned.pcd` | Spot + aligned UAV |
-| `spot_map.pcd` | Spot map (reference, unchanged) |
+| `spot_map.pcd` | Spot map (reference frame, not moved) |
 | `uav_aligned.pcd` | UAV map, initial transform + ICP correction |
 | `uav_before_icp.pcd` | UAV map with the initial transform only (for comparison) |
+| `removed_robot_points.pcd` | Points cut out as "other robot"; `label` tells which cloud they came from |
 | `T_map_from_uav_cloud_frame.txt` | Final 4×4 transform: `p_map = T · p_uav_cloud_frame` |
 | `T_icp_correction_in_map.txt` | The ICP correction alone, expressed in the `map` frame and applied after the initial transform |
 | `spot_traj_tum.txt` | Spot trajectory, `map` frame |
@@ -85,7 +120,7 @@ For the two bags from 2026-12-05 (Spot 3.6 M points, UAV 1.14 M points) the whol
 
 Formats:
 
-- **PCD**: binary, full resolution (no downsampling), fields `x y z intensity label`. `label` is 0 for Spot and 1 for UAV.
+- **PCD**: binary, full resolution (no downsampling), fields `x y z intensity label`. `label` is 0 for Spot and 1 for UAV. All map PCDs have the other-robot points removed unless `--keep-robots` is given.
 - **Trajectories**: TUM format, one `timestamp x y z qx qy qz qw` per line.
 - **Transforms**: 4×4 text matrices, readable with `numpy.loadtxt`.
 
@@ -118,6 +153,7 @@ The script prints a WARNING, without aborting, in these cases:
 2. In the Properties panel set **Scalar Field → Active** to `label`. With the default colour scale, blue is Spot and red is UAV.
 3. Check that the two colours form a single layer on walls and floor; look closely at corners far from the origin and at high structures.
 4. To see the misalignment before ICP, open `spot_map.pcd` together with `uav_before_icp.pcd`.
+5. To check the other-robot removal, open `removed_robot_points.pcd` on top of `merged_aligned.pcd`: the removed points should trace the two robots' paths.
 
 If nearby surfaces match while distant ones show double layers, what remains is a rotation error or drift inside one of the maps; the latter is beyond what this tool can fix.
 
@@ -135,16 +171,22 @@ Neither bag has `map -> UAV cloud frame` in `/tf_static`. The default is valid o
 **`ERROR: ICP lost overlap`**
 The initial transform is too far off and ICP cannot find enough correspondences. Same remedy as above.
 
+**Traces of a robot are still visible**
+Increase `--box-margin`, or give a larger box with `--spot-box` / `--uav-box`. Also check the line in the output that says how many scans used a held pose: if the other robot moved while its bag was not recording, its position is unknown for those scans.
+
+**Too much of the floor or of nearby objects is removed**
+Decrease `--box-margin` (the planner uses 0.1), or disable the step with `--keep-robots`.
+
 **CloudCompare does not open**
 The script looks for `CloudCompare` on `PATH` and in `~/.local/bin`, and needs a graphical display (`DISPLAY` or `WAYLAND_DISPLAY`). When running over SSH, add `--no-view` and open the PCD on the local machine afterwards.
 
 ## Known limitations
 
 - Rigid alignment only; drift inside a single map is not corrected.
-- If both robots are in the scene at the same time, each cloud contains traces of the other robot. Dynamic objects are not removed.
+- Only the other robot is removed, using a box around its recorded pose. Other dynamic objects (people, for example) are not removed.
 - ICP is a local optimization and relies on a roughly correct initial transform. There is no global registration (relocalization).
 - The UAV trajectory transform assumes that the odometry frame equals the cloud frame. If they differ, only the ICP correction is applied and a NOTE is printed.
-- Odometry is currently used only to export trajectories; it does not take part in the alignment.
+- Odometry is used for the other-robot removal and to export trajectories; it does not take part in the alignment.
 - The random sampling seed of the ICP is fixed, so the same input gives the same result.
 
 ## Appendix: installing CloudCompare

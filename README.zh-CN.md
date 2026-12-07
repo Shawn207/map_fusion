@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-把 Spot 和 UAV 各自录制的点云地图融合到同一个坐标系：从两个 ROS1 bag 里提取点云，用刚体 ICP 修正两张地图之间的偏差，输出合并后的 PCD，并自动用 CloudCompare 打开。
+把 Spot 和 UAV 各自录制的点云地图融合到同一个坐标系：从两个 ROS1 bag 里提取点云，用刚体 ICP 修正两张地图之间的偏差，剔除两台机器人互相扫到对方的点，输出合并后的 PCD，并自动用 CloudCompare 打开。
 
 ```bash
 ~/map_fusion/fuse_maps.py --spot spot.bag --uav flight.bag --out ~/bags/fused_xxxx
@@ -51,6 +51,10 @@
 | `--uav-init X Y Z YAW_DEG` | 无 | 手动给定初始变换 `map -> UAV 点云系`，优先级最高 |
 | `--voxel` | `0.05` | ICP 和指标计算用的体素大小（米） |
 | `--no-icp` | 关 | 只套初始变换，不做 ICP |
+| `--keep-robots` | 关 | 不剔除两台机器人互相扫到对方的点 |
+| `--box-margin` | `0.5` | collision box 每一侧的膨胀量（米） |
+| `--spot-box` / `--uav-box` | 取自机器人配置 | body 系下的 collision box `XMIN YMIN ZMIN XMAX YMAX ZMAX`，覆盖配置文件 |
+| `--robot-configs DIR ...` | 代码镜像 | 查找 `collision_box` 的 `autonomous_robot` cfg 目录 |
 | `--no-view` | 关 | 不打开 CloudCompare |
 
 ## 处理流程
@@ -64,19 +68,50 @@
    - 目标点只用 Spot 地图里局部平面性好的点（20 近邻 PCA）。
    - 对应距离阈值分三级收紧：0.5 m → 0.25 m → 0.10 m。
    - 残差用 Cauchy 核加权，降低非重叠区域和动态物体的影响。
-4. **写结果**：把变换作用到全分辨率点云上并输出，同时计算对齐前后的重叠指标。
-5. **可视化**：后台启动 CloudCompare 打开 `merged_aligned.pcd`，脚本随即退出。
+4. **剔除对方机器人**：从每台机器人的点云里去掉扫到另一台机器人身上的点（详见下文）。
+5. **写结果**：把变换作用到全分辨率点云上并输出。
+6. **可视化**：后台启动 CloudCompare 打开 `merged_aligned.pcd`，脚本随即退出。
 
 2026-12-05 的两个 bag（Spot 360 万点、UAV 114 万点）全流程约 13 秒。
+
+## 剔除对方机器人
+
+两台机器人同时在场时会互相扫到对方，在地图里沿对方的路径留下一串残影。第 4 步逐帧把它们去掉：
+
+1. 对每一帧点云，取另一台机器人在该帧时间戳的位置（对其里程计做线性插值，在对齐后的 `map` 系下）。
+2. 去掉这一帧里落在该位置周围一个盒子内的所有点。
+
+**盒子的来源。** 起点是规划器使用的 `collision_box`，从 `autonomous_robot/cfg/<platform>/multi_robo_occ_map_param.yaml` 读取。优先读每台机器人自己的代码镜像，因为两个镜像里 UAV 的盒子不一致；找不到文件时用脚本里抄录的值。
+
+| 机器人 | 配置文件（platform） | `collision_box`（body 系） | 实际使用的盒子（余量 0.5 m） |
+|---|---|---|---|
+| Spot | `~/spot_mirror/.../cfg/exploration_spot` | `[-0.3, -0.15, -0.15, 0.3, 0.15, 0.5]` | x/y 方向 ±0.80 m，z 从 −0.65 到 1.00 m |
+| UAV | `~/uav_mirror/.../cfg/exploration_px4_uav` | `[-0.12, -0.12, 0.0, 0.2, 0.2, 0.2]` | x/y 方向 ±0.70 m，z 从 −0.50 到 0.70 m |
+
+盒子从两方面取保守：
+
+- **与朝向无关**：水平半边长取 collision box 中 `|x|`、`|y|` 的最大值，作为与地图坐标轴对齐的正方形。这和规划器里机器人间碰撞检查的构造方式相同，任何朝向下都成立。
+- **膨胀**：每一侧再加 `--box-margin`（默认 0.5 m）。规划器自己的余量是 0.1 m，在这里不够：2026-12-05 的数据里，UAV 看到的 Spot 沿 Spot 的 x 轴分布在约 −0.8 到 +0.2 m，z 向下到约 −0.6 m（腿），明显超出规划器的盒子。这个余量同时吸收两台机器人之间的时钟偏差，以及本脚本所用位姿坐标系与规划器所用坐标系之间的偏移。
+
+**超出对方 bag 时间范围的帧。** 两个 bag 的时间段通常不完全重合。对于在对方里程计开始之前或结束之后采集的帧，沿用对方的第一个或最后一个已知位姿，即假设它停在那里没动。2026-12-05 的数据里，388 帧 Spot 点云中有 203 帧属于这种情况（UAV 的 bag 已结束、UAV 落在地上），Spot 在那里仍然能扫到它。
+
+**2026-12-05 数据上的结果**：UAV 点云去掉 4,252 个点（0.37%），Spot 点云去掉 26,823 个点（0.75%）。被去掉的点写在 `removed_robot_points.pcd` 里，方便检查。
+
+需要了解的副作用：
+
+- 盒子里的真实结构也会被一并去掉，主要是机器人脚下的那块地面。只有当对方不在那里时这块地面被扫到过，它才会保留在地图里。
+- 剔除在 ICP 之后进行，所以 ICP 本身仍然会看到这些机器人残影。它们不到数据的 1%，并且会被鲁棒核降权。
+- 机器人不会从自己的点云里剔除打在自己身上的点。
 
 ## 输出
 
 | 文件 | 内容 |
 |---|---|
 | `merged_aligned.pcd` | Spot + 对齐后的 UAV |
-| `spot_map.pcd` | Spot 地图（基准，未改动） |
+| `spot_map.pcd` | Spot 地图（基准坐标系，未被移动） |
 | `uav_aligned.pcd` | UAV 地图，初始变换 + ICP 修正 |
 | `uav_before_icp.pcd` | UAV 地图，只套初始变换（对比用） |
+| `removed_robot_points.pcd` | 作为“对方机器人”被剔除的点；`label` 表示它们来自哪台机器人的点云 |
 | `T_map_from_uav_cloud_frame.txt` | 最终 4×4 变换：`p_map = T · p_uav点云系` |
 | `T_icp_correction_in_map.txt` | 单独的 ICP 修正量，在 `map` 系下、作用于初始变换之后 |
 | `spot_traj_tum.txt` | Spot 轨迹，`map` 系 |
@@ -85,7 +120,7 @@
 
 格式说明：
 
-- **PCD**：binary，全分辨率（不降采样），字段为 `x y z intensity label`。`label` 为 0 表示 Spot，1 表示 UAV。
+- **PCD**：binary，全分辨率（不降采样），字段为 `x y z intensity label`。`label` 为 0 表示 Spot，1 表示 UAV。除非加了 `--keep-robots`，所有地图 PCD 都已剔除对方机器人的点。
 - **轨迹**：TUM 格式，每行 `timestamp x y z qx qy qz qw`。
 - **变换矩阵**：4×4 文本，可用 `numpy.loadtxt` 读取。
 
@@ -118,6 +153,7 @@ UAV->Spot after  ICP: median NN dist 0.081 m | within 5 cm: 41.5% | 10 cm: 51.9%
 2. 在 Properties 面板把 **Scalar Field → Active** 设为 `label`。默认色带下蓝色是 Spot，红色是 UAV。
 3. 看墙面、地面处两种颜色是否贴成一层；重点检查离原点远的墙角和高处。
 4. 想看对齐前的错位，可以同时打开 `spot_map.pcd` 和 `uav_before_icp.pcd`。
+5. 想检查对方机器人的剔除效果，把 `removed_robot_points.pcd` 叠在 `merged_aligned.pcd` 上：被去掉的点应该沿着两台机器人的路径分布。
 
 如果近处贴合而远处有重影，说明残余的是旋转误差或单张地图内部的漂移，后者超出了本工具的能力范围。
 
@@ -135,16 +171,22 @@ bag 里没有默认名字的 topic。报错信息会列出该 bag 里所有的 P
 **`ERROR: ICP lost overlap`**
 初始变换错得太远，ICP 找不到足够的对应点。处理方法同上。
 
+**地图里还能看到机器人的残影**
+调大 `--box-margin`，或用 `--spot-box` / `--uav-box` 给一个更大的盒子。同时留意输出里“多少帧沿用了首末位姿”那一行：如果对方在它的 bag 没有录制的时段里移动过，那些帧里它的位置是未知的。
+
+**地面或附近物体被去掉太多**
+调小 `--box-margin`（规划器用的是 0.1），或用 `--keep-robots` 关闭这一步。
+
 **CloudCompare 没有自动打开**
 脚本在 `PATH` 和 `~/.local/bin` 里找 `CloudCompare`，并且需要有图形显示（`DISPLAY` 或 `WAYLAND_DISPLAY`）。通过 SSH 运行时请加 `--no-view`，之后在本机手动打开 PCD。
 
 ## 已知限制
 
 - 只做刚体对齐，不修正单张地图内部的漂移。
-- 两台机器人如果同时在场，各自的点云里会留下对方的残影，脚本不做动态物体剔除。
+- 只剔除对方机器人，方法是在其记录的位姿周围取一个盒子。其他动态物体（例如人）不会被剔除。
 - ICP 是局部优化，依赖初始变换大致正确，没有全局配准（重定位）能力。
 - UAV 轨迹的变换假设里程计的 frame 和点云的 frame 相同；不同时只套用 ICP 修正量，并在输出里给出 NOTE。
-- 里程计目前只用于导出轨迹，不参与对齐。
+- 里程计用于剔除对方机器人和导出轨迹，不参与对齐。
 - ICP 的随机采样种子是固定的，同样的输入会得到同样的结果。
 
 ## 附：CloudCompare 的安装

@@ -6,8 +6,9 @@ Pipeline
   2. bring the UAV cloud into the Spot `map` frame with the static transform
      (taken from /tf_static in either bag, or --uav-init, or the built-in default)
   3. refine that transform with a rigid point-to-plane ICP (UAV -> Spot)
-  4. write PCDs, transforms, trajectories and a report
-  5. open the merged cloud in CloudCompare
+  4. remove the points each robot scanned on the other robot (pose + inflated collision box)
+  5. write PCDs, transforms, trajectories and a report
+  6. open the merged cloud in CloudCompare
 
 Usage
   fuse_maps.py --spot spot.bag --uav flight.bag [--out DIR] [--no-view]
@@ -17,6 +18,7 @@ Only needs numpy + scipy (no ROS installation).
 import argparse
 import datetime
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,22 @@ from minibag import Bag, parse_odometry, parse_pc2_meta, parse_tf  # noqa: E402
 # Static transform map -> uav/camera_init used when no bag contains it in /tf_static
 # and --uav-init is not given: (x, y, z, yaw_deg). Value from the 2026-12-05 flight.
 DEFAULT_UAV_INIT = (0.0, -1.73, 0.125, 0.0)
+
+# Collision boxes [xmin ymin zmin xmax ymax zmax] in the robot body frame, as used by the planner
+# (`collision_box` in autonomous_robot/cfg/<platform>/multi_robo_occ_map_param.yaml).
+# They are read from the config files below when present; these values are the fallback
+# (copied from the configs on 2026-12-06).
+# Each robot's own code mirror is searched first: the two mirrors disagree on the other platform's box.
+ROBOT_CFG_DIRS = {"spot": ("~/spot_mirror/planner_heter_ws/src/autonomous_robot/cfg",
+                           "~/uav_mirror/src/autonomous_robot/cfg"),
+                  "uav": ("~/uav_mirror/src/autonomous_robot/cfg",
+                          "~/spot_mirror/planner_heter_ws/src/autonomous_robot/cfg")}
+ROBOT_PLATFORM = {"spot": "exploration_spot", "uav": "exploration_px4_uav"}
+FALLBACK_BOX = {"spot": (-0.3, -0.15, -0.15, 0.3, 0.15, 0.5), "uav": (-0.12, -0.12, 0.0, 0.2, 0.2, 0.2)}
+# The planner boxes are smaller than what the other robot's LiDAR actually sees (legs, props,
+# pose-frame offsets, clock offset), so they are inflated by this margin on every side.
+DEFAULT_BOX_MARGIN = 0.5
+
 PC2_DTYPES = {1: "i1", 2: "u1", 3: "i2", 4: "u2", 5: "i4", 6: "u4", 7: "f4", 8: "f8"}
 
 
@@ -40,7 +58,8 @@ def log(msg=""):
 
 # ----------------------------------------------------------------- bag reading
 def read_robot(path, cloud_topic, odom_topic):
-    """Return dict(xyz Nx3, intensity N, frame, n_scans, odom Mx8 [t x y z qx qy qz qw], odom_frame, tf_static)."""
+    """Return dict(xyz Nx3, intensity N, scan_stamp S, scan_size S, frame, n_scans,
+    odom Mx8 [t x y z qx qy qz qw], odom_frame, tf_static)."""
     try:
         bag = Bag(path)
     except Exception as e:
@@ -51,7 +70,7 @@ def read_robot(path, cloud_topic, odom_topic):
             pcs = [k for k, v in topics.items() if v["type"] in ("sensor_msgs/PointCloud2", "nav_msgs/Odometry")]
             sys.exit("ERROR: topic %s not found in %s\n       PointCloud2/Odometry topics in this bag: %s"
                      % (t, path, ", ".join(sorted(pcs)) or "none"))
-    pts, inten, odom, tfs = [], [], [], []
+    pts, inten, odom, tfs, stamps = [], [], [], [], []
     frame = odom_frame = None
     for topic, _, raw in bag.messages({cloud_topic, odom_topic, "/tf_static"}):
         if topic == cloud_topic:
@@ -65,6 +84,7 @@ def read_robot(path, cloud_topic, odom_topic):
             i = a["intensity"].astype(np.float32) if "intensity" in names else np.zeros(len(p), np.float32)
             ok = np.isfinite(p).all(1)
             pts.append(p[ok])
+            stamps.append(m["stamp"])
             inten.append(i[ok])
         elif topic == odom_topic:
             o = parse_odometry(raw)
@@ -75,6 +95,7 @@ def read_robot(path, cloud_topic, odom_topic):
     odom = np.array(odom)
     odom = odom[np.argsort(odom[:, 0])]
     return dict(xyz=np.vstack(pts), intensity=np.concatenate(inten), frame=frame, n_scans=len(pts),
+                scan_stamp=np.array(stamps), scan_size=np.array([len(x) for x in pts]),
                 odom=odom, odom_frame=odom_frame, tf_static=tfs)
 
 
@@ -176,6 +197,51 @@ def fmt_stats(s):
         s["median"], 100 * s["lt5"], 100 * s["lt10"], 100 * s["lt30"])
 
 
+# ------------------------------------------------------- other-robot removal
+def load_collision_box(robot, cfg_dirs):
+    """collision_box of `robot` ('spot' | 'uav') from the autonomous_robot configs, else the fallback."""
+    for d in cfg_dirs:
+        f = os.path.join(os.path.expanduser(d), ROBOT_PLATFORM[robot], "multi_robo_occ_map_param.yaml")
+        if not os.path.isfile(f):
+            continue
+        for line in open(f):
+            m = re.match(r"\s*collision_box\s*:\s*\[([^\]]+)\]", line)
+            if m:
+                v = [float(x) for x in m.group(1).split(",")]
+                if len(v) == 6:
+                    return tuple(v), f
+    return FALLBACK_BOX[robot], "built-in fallback (config file not found)"
+
+
+def conservative_box(box, margin):
+    """Yaw-free box around the robot position: (half_xy, z_lo, z_hi).
+
+    Same construction as the planner's inter-robot check: the horizontal extent is the
+    largest |x|,|y| of the collision box (so it holds for any heading), plus the margin."""
+    half_xy = max(abs(box[0]), abs(box[1]), abs(box[3]), abs(box[4])) + margin
+    return half_xy, box[2] - margin, box[5] + margin
+
+
+def other_robot_mask(xyz, scan_stamp, scan_size, other_odom, half_xy, z_lo, z_hi):
+    """True for points inside the other robot's box at the time their scan was taken.
+
+    other_odom: Mx8 [t x y z ...] in the same frame as xyz. Outside its time range the first /
+    last pose is held (the robot is assumed to sit there before / after its bag was recorded).
+    Returns (mask, number of scans that needed a held pose)."""
+    t = other_odom[:, 0]
+    c = np.stack([np.interp(scan_stamp, t, other_odom[:, k]) for k in (1, 2, 3)], 1)  # clamps at the ends
+    d = xyz - np.repeat(c, scan_size, axis=0)
+    mask = (np.abs(d[:, 0]) < half_xy) & (np.abs(d[:, 1]) < half_xy) & (d[:, 2] > z_lo) & (d[:, 2] < z_hi)
+    return mask, int(((scan_stamp < t[0]) | (scan_stamp > t[-1])).sum())
+
+
+def transform_odom(odom, T):
+    out = odom.copy()
+    out[:, 1:4] = apply_T(T, odom[:, 1:4])
+    out[:, 4:8] = (Rotation.from_matrix(T[:3, :3]) * Rotation.from_quat(odom[:, 4:8])).as_quat()
+    return out
+
+
 # ---------------------------------------------------------------------- output
 def write_pcd(path, xyz, intensity, label):
     n = len(xyz)
@@ -190,13 +256,9 @@ def write_pcd(path, xyz, intensity, label):
         f.write(a.tobytes())
 
 
-def write_tum(path, odom, T=None):
-    """odom: Mx8 [t x y z qx qy qz qw]; optionally left-multiply every pose by T."""
-    out = odom.copy()
-    if T is not None:
-        out[:, 1:4] = apply_T(T, odom[:, 1:4])
-        out[:, 4:8] = (Rotation.from_matrix(T[:3, :3]) * Rotation.from_quat(odom[:, 4:8])).as_quat()
-    np.savetxt(path, out, fmt="%.6f " + " ".join(["%.6f"] * 7), header="timestamp x y z qx qy qz qw (map frame)")
+def write_tum(path, odom):
+    """odom: Mx8 [t x y z qx qy qz qw], already in the map frame."""
+    np.savetxt(path, odom, fmt="%.6f " + " ".join(["%.6f"] * 7), header="timestamp x y z qx qy qz qw (map frame)")
 
 
 def find_cloudcompare():
@@ -222,6 +284,17 @@ def main():
                     help="initial transform map -> UAV cloud frame; overrides /tf_static")
     ap.add_argument("--voxel", type=float, default=0.05, help="voxel size [m] used for ICP and metrics")
     ap.add_argument("--no-icp", action="store_true", help="only apply the initial transform")
+    ap.add_argument("--keep-robots", action="store_true",
+                    help="do not remove the points each robot scanned on the other robot")
+    ap.add_argument("--box-margin", type=float, default=DEFAULT_BOX_MARGIN,
+                    help="inflation [m] added on every side of the collision boxes (default %(default)s)")
+    ap.add_argument("--spot-box", type=float, nargs=6, metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"),
+                    help="Spot collision box in its body frame; overrides the robot config")
+    ap.add_argument("--uav-box", type=float, nargs=6, metavar=("XMIN", "YMIN", "ZMIN", "XMAX", "YMAX", "ZMAX"),
+                    help="UAV collision box in its body frame; overrides the robot config")
+    ap.add_argument("--robot-configs", nargs="+", metavar="DIR",
+                    help="autonomous_robot cfg directories searched for collision_box "
+                         "(default: each robot's code mirror under ~/spot_mirror and ~/uav_mirror)")
     ap.add_argument("--no-view", action="store_true", help="do not open CloudCompare")
     args = ap.parse_args()
 
@@ -233,7 +306,7 @@ def main():
         log(msg)
         report.append(msg)
 
-    say("[1/5] reading bags")
+    say("[1/6] reading bags")
     spot = read_robot(args.spot, args.spot_cloud, args.spot_odom)
     uav = read_robot(args.uav, args.uav_cloud, args.uav_odom)
     for name, path, r in (("Spot", args.spot, spot), ("UAV", args.uav, uav)):
@@ -241,7 +314,7 @@ def main():
         say("       %d scans, %d points, cloud frame '%s', %d odom poses (frame '%s')"
             % (r["n_scans"], len(r["xyz"]), r["frame"], len(r["odom"]), r["odom_frame"]))
 
-    say("[2/5] initial transform into '%s'" % args.map_frame)
+    say("[2/6] initial transform into '%s'" % args.map_frame)
     tfs = spot["tf_static"] + uav["tf_static"]
 
     def init_for(name, frame, cli):
@@ -278,10 +351,10 @@ def main():
 
     T_icp = np.eye(4)
     if args.no_icp:
-        say("[3/5] ICP skipped (--no-icp)")
+        say("[3/6] ICP skipped (--no-icp)")
         after = before
     else:
-        say("[3/5] rigid point-to-plane ICP (UAV -> Spot), %d -> %d voxel points" % (len(U), len(S)))
+        say("[3/6] rigid point-to-plane ICP (UAV -> Spot), %d -> %d voxel points" % (len(U), len(S)))
         T_icp, _ = icp_point_to_plane(U, S, args.voxel)
         after = overlap_stats(apply_T(T_icp, U), S)
         say("  ICP correction (in map frame): %s" % describe_T(T_icp))
@@ -297,7 +370,39 @@ def main():
     T_final = T_icp @ T_init
     uav_final_xyz = apply_T(T_final, uav["xyz"])
 
-    say("[4/5] writing results to %s" % os.path.abspath(out))
+    # trajectories in the map frame (also the poses used to cut the robots out of each other's cloud)
+    spot_odom_map = spot["odom"] if spot["odom_frame"].strip("/") == args.map_frame \
+        else transform_odom(spot["odom"], T_spot)
+    uav_odom_in_cloud_frame = uav["odom_frame"].strip("/") == (uav["frame"] or "").strip("/")
+    uav_odom_map = transform_odom(uav["odom"], T_final if uav_odom_in_cloud_frame else T_icp)
+
+    removed = None
+    if args.keep_robots:
+        say("[4/6] other-robot removal skipped (--keep-robots)")
+    else:
+        say("[4/6] removing the points each robot scanned on the other robot (box margin %.2f m)" % args.box_margin)
+        keep, removed_parts = {}, []
+        for seer, seen, r, xyz, other_odom, cli in (("UAV", "spot", uav, uav_final_xyz, spot_odom_map, args.spot_box),
+                                                    ("Spot", "uav", spot, spot["xyz"], uav_odom_map, args.uav_box)):
+            box, src = (tuple(cli), "command line") if cli is not None else load_collision_box(seen, args.robot_configs or ROBOT_CFG_DIRS[seen])
+            half_xy, z_lo, z_hi = conservative_box(box, args.box_margin)
+            mask, n_held = other_robot_mask(xyz, r["scan_stamp"], r["scan_size"], other_odom, half_xy, z_lo, z_hi)
+            keep[seer] = ~mask
+            removed_parts.append((xyz[mask], r["intensity"][mask], np.full(mask.sum(), 0 if seer == "Spot" else 1)))
+            say("  %s box: collision_box %s from %s" % (seen.capitalize() if seen == "spot" else "UAV", list(box), src))
+            say("       -> yaw-free box +-%.2f m in x/y, z in [%.2f, %.2f] m around the %s pose"
+                % (half_xy, z_lo, z_hi, seen.capitalize() if seen == "spot" else "UAV"))
+            say("       removed %d of %d points (%.2f%%) from the %s cloud%s"
+                % (mask.sum(), len(mask), 100.0 * mask.mean(), seer,
+                   "; pose held at first/last value for %d of %d scans outside the other bag's time range"
+                   % (n_held, len(r["scan_stamp"])) if n_held else ""))
+        removed = tuple(np.concatenate([p[k] for p in removed_parts]) for k in range(3))
+        ku, ks = keep["UAV"], keep["Spot"]
+        uav["xyz"], uav["intensity"] = uav["xyz"][ku], uav["intensity"][ku]
+        uav_init_xyz, uav_final_xyz = uav_init_xyz[ku], uav_final_xyz[ku]
+        spot["xyz"], spot["intensity"] = spot["xyz"][ks], spot["intensity"][ks]
+
+    say("[5/6] writing results to %s" % os.path.abspath(out))
     zs, zu = np.zeros(len(spot["xyz"])), np.ones(len(uav["xyz"]))
     write_pcd(os.path.join(out, "spot_map.pcd"), spot["xyz"], spot["intensity"], zs)
     write_pcd(os.path.join(out, "uav_before_icp.pcd"), uav_init_xyz, uav["intensity"], zu)
@@ -309,18 +414,18 @@ def main():
                header="4x4: p_map = T * p_('%s')  (initial transform followed by ICP correction)" % uav["frame"])
     np.savetxt(os.path.join(out, "T_icp_correction_in_map.txt"), T_icp, fmt="%.8f",
                header="4x4 ICP correction, applied in the map frame after the initial transform")
-    write_tum(os.path.join(out, "spot_traj_tum.txt"), spot["odom"],
-              None if spot["odom_frame"].strip("/") == args.map_frame else T_spot)
-    uav_odom_in_cloud_frame = uav["odom_frame"].strip("/") == (uav["frame"] or "").strip("/")
-    write_tum(os.path.join(out, "uav_traj_aligned_tum.txt"), uav["odom"],
-              T_final if uav_odom_in_cloud_frame else T_icp)
+    write_tum(os.path.join(out, "spot_traj_tum.txt"), spot_odom_map)
+    write_tum(os.path.join(out, "uav_traj_aligned_tum.txt"), uav_odom_map)
+    if removed is not None:
+        write_pcd(os.path.join(out, "removed_robot_points.pcd"), *removed)
     if not uav_odom_in_cloud_frame:
         say("  NOTE: UAV odom frame '%s' differs from its cloud frame '%s'; only the ICP correction "
             "was applied to the UAV trajectory." % (uav["odom_frame"], uav["frame"]))
     for f in ("merged_aligned.pcd   Spot + aligned UAV; scalar field 'label': 0 = Spot, 1 = UAV",
-              "spot_map.pcd         Spot map (reference, unchanged)",
+              "spot_map.pcd         Spot map (reference frame, not moved)",
               "uav_aligned.pcd      UAV map after initial transform + ICP",
               "uav_before_icp.pcd   UAV map with the initial transform only",
+              "removed_robot_points.pcd   points cut out as 'other robot' (label = cloud they came from)",
               "T_map_from_uav_cloud_frame.txt / T_icp_correction_in_map.txt   4x4 transforms",
               "spot_traj_tum.txt / uav_traj_aligned_tum.txt   trajectories in the map frame (TUM format)"):
         say("  " + f)
@@ -328,15 +433,15 @@ def main():
         f.write("\n".join(report) + "\n")
 
     if args.no_view:
-        log("[5/5] viewer skipped (--no-view)")
+        log("[6/6] viewer skipped (--no-view)")
         return
     cc = find_cloudcompare()
     if cc is None:
-        log("[5/5] CloudCompare not found on PATH; open %s manually" % merged)
+        log("[6/6] CloudCompare not found on PATH; open %s manually" % merged)
     elif not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        log("[5/5] no display available; open %s in CloudCompare manually" % merged)
+        log("[6/6] no display available; open %s in CloudCompare manually" % merged)
     else:
-        log("[5/5] opening CloudCompare (in Properties set Scalar Field -> Active = 'label': 0 Spot, 1 UAV)")
+        log("[6/6] opening CloudCompare (in Properties set Scalar Field -> Active = 'label': 0 Spot, 1 UAV)")
         subprocess.Popen([cc, os.path.abspath(merged)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
 
